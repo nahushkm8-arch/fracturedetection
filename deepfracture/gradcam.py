@@ -4,85 +4,104 @@ import numpy as np
 import cv2
 import matplotlib.pyplot as plt
 
+
 class GradCAM:
     def __init__(self, model, target_layer):
         """
-        Initialize Grad-CAM with PyTorch model and target layer.
+        Grad-CAM using retain_grad() + backward().
+        Compatible with DenseNet's functional inplace ReLU ops.
         """
         self.model = model
         self.target_layer = target_layer
-        self.feature_maps = None
-        self.gradients = None
-        
-        # Register hooks
-        self.target_layer.register_forward_hook(self.save_feature_maps)
-        # Use full backward hook for PyTorch >= 2.0 compatibility
-        self.target_layer.register_full_backward_hook(self.save_gradients)
-        
-    def save_feature_maps(self, module, input, output):
-        self.feature_maps = output.detach()
-        
-    def save_gradients(self, module, grad_in, grad_out):
-        self.gradients = grad_out[0].detach()
 
     def generate_heatmap(self, input_image, target_class=None):
         """
-        Generate Grad-CAM heatmap for the given input image.
+        Generate Grad-CAM heatmap.
+        Strategy:
+          1. Detach and re-enable grad on input → builds full computation graph.
+          2. retain_grad() on feature map inside forward hook → allows .grad on non-leaf.
+          3. score.backward() → fills feature.grad cleanly.
+          4. No backward hooks → avoids the inplace ReLU conflict entirely.
         """
-        # Ensure model is in eval mode
         self.model.eval()
-        
-        # Forward pass
-        output = self.model(input_image)
-        
-        if target_class is None:
-            target_class = output.argmax(dim=1).item()
-            
-        # Backward pass
-        self.model.zero_grad()
-        class_loss = output[0, target_class]
-        class_loss.backward()
-        
-        # Compute the guided gradients
-        weights = torch.mean(self.gradients, dim=(2, 3), keepdim=True)
-        cam = torch.sum(weights * self.feature_maps, dim=1).squeeze(0)
-        
-        # ReLU passed to CAM
-        cam = F.relu(cam)
-        cam = cam.cpu().numpy()
-        
-        # Normalize
-        cam = cam - np.min(cam)
-        cam = cam / (np.max(cam) + 1e-8)
-        
-        return cam, target_class
+
+        features_holder = {}
+
+        def forward_hook(module, input, output):
+            # output is a non-leaf tensor; retain_grad() lets us read .grad later
+            features_holder['features'] = output
+            output.retain_grad()
+
+        hook = self.target_layer.register_forward_hook(forward_hook)
+
+        try:
+            with torch.enable_grad():
+                # Fresh tensor with grad enabled — builds complete computation graph
+                x = input_image.detach().requires_grad_(True)
+
+                output = self.model(x)
+
+                if target_class is None:
+                    target_class = int(output.argmax(dim=1).item())
+
+                # Zero any existing grads
+                self.model.zero_grad()
+                if x.grad is not None:
+                    x.grad.zero_()
+
+                # Backward from class score
+                score = output[0, target_class]
+                score.backward()
+
+            features = features_holder.get('features')
+            if features is None:
+                raise ValueError("Forward hook did not capture feature maps.")
+
+            grads = features.grad
+            if grads is None:
+                raise ValueError(
+                    "feature.grad is None — the feature map is not in the "
+                    "computation graph. Check target_layer."
+                )
+
+            # Global Average Pool of gradients → importance weights per channel
+            weights = grads.mean(dim=(2, 3), keepdim=True)
+
+            # Weighted sum of feature maps
+            cam = (weights * features.detach()).sum(dim=1).squeeze(0)
+
+            # ReLU: keep only positive contributions
+            cam = F.relu(cam)
+            cam = cam.cpu().numpy()
+
+            # Normalise to [0, 1]
+            cam_min, cam_max = cam.min(), cam.max()
+            cam = (cam - cam_min) / (cam_max - cam_min + 1e-8)
+
+            return cam, target_class
+
+        finally:
+            hook.remove()
+
 
 def overlay_heatmap(original_img_path, heatmap, save_path=None):
     """
-    Overlay the heatmap on the original image.
+    Overlay the Grad-CAM heatmap on the original image.
     """
-    # Read original image
     raw_img = cv2.imread(original_img_path)
     if raw_img is None:
         raise ValueError(f"Could not read image at {original_img_path}")
     raw_img = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
-    
-    # Resize heatmap to match original image size
+
     heatmap_resized = cv2.resize(heatmap, (raw_img.shape[1], raw_img.shape[0]))
-    
-    # Convert heatmap to uint8
     heatmap_uint8 = np.uint8(255 * heatmap_resized)
-    
-    # Apply colormap
     colormap = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
     colormap = cv2.cvtColor(colormap, cv2.COLOR_BGR2RGB)
-    
-    # Overlay heatmap on image
+
     alpha = 0.5
-    overlayed_img = cv2.addWeighted(raw_img, alpha, colormap, 1 - alpha, 0)
-    
+    overlayed = cv2.addWeighted(raw_img, alpha, colormap, 1 - alpha, 0)
+
     if save_path:
-        # Convert back to BGR to save via cv2, or use plt.imsave which expects RGB
-        plt.imsave(save_path, overlayed_img)
-        
-    return overlayed_img
+        plt.imsave(save_path, overlayed)
+
+    return overlayed

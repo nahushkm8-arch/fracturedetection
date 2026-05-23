@@ -6,7 +6,7 @@ import os
 import cv2
 import numpy as np
 
-from model import DeepFractureModel, BaselineCNN
+from model import DeepFractureModel, EfficientNetModel
 from utils import get_transforms, extract_image_features
 from gradcam import GradCAM, overlay_heatmap
 from risk_model import RiskStratificationModel
@@ -31,18 +31,20 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 @st.cache_resource
-def load_models(model_type, _cache_buster="v2"):
+def load_models(model_type, _cache_buster="v3"):
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
     
-    if 'ResNet50' in model_type:
+    if 'DenseNet169' in model_type:
         model = DeepFractureModel(num_classes=2, freeze_layers=True)
         weight_path = 'best_resnet.pth'
     else:
-        model = BaselineCNN(num_classes=2)
+        model = EfficientNetModel(num_classes=2, freeze_layers=False)
         weight_path = 'best_baseline.pth'
         
     if os.path.exists(weight_path):
-        model.load_state_dict(torch.load(weight_path, map_location=device))
+        model.load_state_dict(
+            torch.load(weight_path, map_location=device, weights_only=True)
+        )
     
     model.to(device)
     model.eval()
@@ -54,7 +56,7 @@ def main():
     st.markdown("<div class='main-header'>🦴 DeepFracture: XAI & Risk-Aware Framework</div>", unsafe_allow_html=True)
     
     st.sidebar.title("Research Settings")
-    model_choice = st.sidebar.radio("Select Model Architecture:", ['ResNet50 (Transfer Learning)', 'Baseline CNN (Scratch)'])
+    model_choice = st.sidebar.radio("Select Model Architecture:", ['DenseNet169 (Transfer Learning)', 'EfficientNet-B0 (Lightweight)'])
     
     st.sidebar.info("""
     **DeepFracture (Research Edition)** integrates:
@@ -63,12 +65,18 @@ def main():
     3. **Structural Risk**: Random Forest over GLCM, Density, Intensity features.
     """)
     
+    st.sidebar.title("Patient Baseline")
+    age = st.sidebar.slider("Age", 18, 100, 50)
+    sex = st.sidebar.selectbox("Sex", ["Male", "Female"])
+    sex_val = 1 if sex == "Male" else 0
+    bmi = st.sidebar.number_input("BMI", 10.0, 50.0, 25.0)
+    
     model, risk_model, device = load_models(model_choice)
     # Target layer logic
-    if 'ResNet50' in model_choice:
-        target_layer = model.resnet.layer4[-1]
+    if 'DenseNet169' in model_choice:
+        target_layer = model.model.features.norm5
     else:
-        target_layer = model.features[-3] # Last Conv's output
+        target_layer = model.model.features[-1]  # EfficientNet last ConvBNAct block
         
     classes = ['Fractured', 'Normal'] 
     
@@ -91,23 +99,29 @@ def main():
             input_tensor = transform(image).unsqueeze(0).to(device)
             
             with st.spinner(f'Running framework using {model_choice}...'):
+                # Step 1: Prediction — no gradients needed
                 with torch.no_grad():
                     output = model(input_tensor)
                     probs = F.softmax(output, dim=1)
                     conf_score, pred_class = torch.max(probs, 1)
                     pred_label = classes[pred_class.item()]
                     conf_val = conf_score.item()
-                    
-                # XAI (Grad-CAM depends on architecture)
-                grad_cam = GradCAM(model, target_layer)
-                heatmap, _ = grad_cam.generate_heatmap(input_tensor, target_class=pred_class.item())
-                heatmap_path = f"heatmap_{pred_label}.jpg"
-                overlay_heatmap(temp_img_path, heatmap, save_path=heatmap_path)
                 
-                # Risk Module
+                # Step 2: Grad-CAM — must run WITH gradients (outside no_grad)
+                try:
+                    grad_cam = GradCAM(model, target_layer)
+                    heatmap, _ = grad_cam.generate_heatmap(input_tensor, target_class=pred_class.item())
+                    heatmap_path = f"heatmap_{pred_label}.jpg"
+                    overlay_heatmap(temp_img_path, heatmap, save_path=heatmap_path)
+                    gradcam_ok = True
+                except Exception as e:
+                    gradcam_ok = False
+                    st.error(f"Grad-CAM Error: {type(e).__name__}: {e}")
+                
+                # Step 3: Risk Module
                 mean_int, std_dev, edge_density, contrast, homogeneity = extract_image_features(temp_img_path)
                 fracture_prob = probs[0][0].item() if classes[0] == 'Fractured' else probs[0][1].item()
-                risk_category = risk_model.predict_risk(fracture_prob, mean_int, std_dev, edge_density, contrast, homogeneity)
+                risk_category = risk_model.predict_risk(fracture_prob, mean_int, std_dev, edge_density, contrast, homogeneity, age, sex_val, bmi)
                 
             with col2:
                 st.markdown(f"""
@@ -136,12 +150,17 @@ def main():
             with hcol1:
                 st.image(image, caption="Original", use_container_width=True)
             with hcol2:
-                st.image(heatmap_path, caption=f"Grad-CAM Heatmap via {model_choice}", use_container_width=True)
+                if gradcam_ok and os.path.exists(heatmap_path):
+                    st.image(heatmap_path, caption=f"Grad-CAM Heatmap via {model_choice}", use_container_width=True)
+                else:
+                    st.info("Grad-CAM heatmap could not be generated for this image.")
+
                 
             if os.path.exists(temp_img_path): os.remove(temp_img_path)
 
     with tab2:
-        model_key = 'resnet' if 'ResNet50' in model_choice else 'baseline'
+        model_key = 'resnet' if 'DenseNet169' in model_choice else 'baseline'
+        model_label = 'DenseNet169' if 'DenseNet169' in model_choice else 'EfficientNet-B0'
         st.write(f"### Performance Dashboard ({model_choice})")
         
         col_cm, col_roc = st.columns(2)
@@ -159,14 +178,61 @@ def main():
         st.write("### Error Analysis")
         error_dir = f'error_analysis_{model_key}'
         if os.path.exists(error_dir) and len(os.listdir(error_dir)) > 0:
-            st.warning("Misclassified images logged during latest evaluation:")
-            err_files = os.listdir(error_dir)[:5] # Show max 5
-            cols = st.columns(len(err_files))
-            for i, f in enumerate(err_files):
-                cols[i].image(os.path.join(error_dir, f), caption=f, use_container_width=True)
-            st.write("**Possible Reasons for Misclassification:** Ambiguous fracture lines, poor contrast, overlapping bone structures, or foreign artifacts (implants/casts) disrupting the texture features.")
+            all_errors = os.listdir(error_dir)
+
+            # Separate into False Negatives and False Positives by filename prefix
+            false_negatives = sorted([f for f in all_errors if f.startswith('true_Fractured_pred_Normal')])
+            false_positives = sorted([f for f in all_errors if f.startswith('true_Normal_pred_Fractured')])
+            total = len(all_errors)
+
+            st.error(f"**{total} misclassified images** found in last evaluation run.")
+
+            # Summary metrics row
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Total Errors", total)
+            m2.metric("False Negatives (Missed Fractures)", len(false_negatives),
+                      help="Model predicted Normal but the X-ray was actually Fractured — the more dangerous error.")
+            m3.metric("False Positives (Over-diagnosed)", len(false_positives),
+                      help="Model predicted Fractured but the X-ray was actually Normal.")
+
+            st.write("---")
+
+            # False Negatives — clinically most dangerous
+            st.markdown("#### 🔴 False Negatives — Missed Fractures")
+            st.caption("Ground truth: **Fractured** → Model predicted: **Normal** — these are the most critical errors as a missed fracture can delay treatment.")
+            if false_negatives:
+                fn_show = false_negatives[:4]
+                fn_cols = st.columns(len(fn_show))
+                for i, fname in enumerate(fn_show):
+                    fn_cols[i].image(os.path.join(error_dir, fname),
+                                     caption="Missed Fracture",
+                                     use_container_width=True)
+            else:
+                st.success("No false negatives — all fractures were correctly identified.")
+
+            st.write("")
+
+            # False Positives
+            st.markdown("#### 🟡 False Positives — Over-diagnosed")
+            st.caption("Ground truth: **Normal** → Model predicted: **Fractured** — leads to unnecessary follow-up but less dangerous than false negatives.")
+            if false_positives:
+                fp_show = false_positives[:4]
+                fp_cols = st.columns(len(fp_show))
+                for i, fname in enumerate(fp_show):
+                    fp_cols[i].image(os.path.join(error_dir, fname),
+                                     caption="Normal Misclassified",
+                                     use_container_width=True)
+            else:
+                st.success("No false positives — no normal X-rays were misclassified as fractured.")
+
+            st.write("---")
+            st.markdown("""
+            **Common causes of misclassification:**
+            - **False Negatives:** Hairline / stress fractures with very subtle cortical discontinuity, poor image contrast, fractures partially obscured by overlapping bone
+            - **False Positives:** Bone spurs, growth plates in younger patients, surgical implants or casts disrupting texture features, severe osteoporosis mimicking fracture patterns
+            """)
         else:
-            st.write("No error analysis logs found yet.")
+            st.info("No error analysis logs yet. Run training with `python3 train_mura.py` to generate misclassification examples.")
 
     with tab3:
         st.write("### The Importance of Explainable AI (XAI) in Medicine")
